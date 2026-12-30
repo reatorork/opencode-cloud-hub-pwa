@@ -29,6 +29,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Guard docs-only public mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          for forbidden in environment_backup server .devcontainer; do
+            if [ -e "$forbidden" ]; then
+              echo "::error::Public mirror must contain only docs/, .github/workflows/deploy.yml and README.md; found forbidden path: $forbidden"
+              exit 1
+            fi
+          done
+          echo "Mirror guard OK: no environment_backup/, server/ or .devcontainer/ in checkout."
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

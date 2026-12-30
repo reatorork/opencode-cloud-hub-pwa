@@ -1,11 +1,13 @@
 /* OpenCode Cloud Hub — service worker (vanilla, no build step).
-   - precaches the app shell into och-shell-v1
+   - precaches the app shell into och-shell-v2
    - navigations: network-first, fallback to cached index.html
    - same-origin static assets: cache-first with background update
+   - same-origin caching is limited to known shell paths and static asset types;
+     arbitrary same-origin GET responses (e.g. JSON APIs) are never cached
    - only same-origin GET requests are handled; cross-origin (GitHub API, helper backend)
      and non-GET requests are never intercepted or cached. */
 
-const CACHE_NAME = 'och-shell-v1';
+const CACHE_NAME = 'och-shell-v2';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -16,10 +18,12 @@ const PRECACHE_URLS = [
   './icons/icon-512.png'
 ];
 
+// Only real static asset types are cacheable; JSON/text/XML are excluded on purpose
+// (manifest.json is still cacheable because it is an explicit app-shell path).
 const STATIC_EXTENSIONS = [
-  '.css', '.js', '.mjs', '.json', '.webmanifest',
+  '.css', '.js', '.mjs',
   '.png', '.jpg', '.jpeg', '.svg', '.ico', '.webp', '.gif',
-  '.woff', '.woff2', '.ttf', '.otf', '.txt', '.xml'
+  '.woff', '.woff2', '.ttf', '.otf'
 ];
 
 const OFFLINE_HTML =
@@ -34,13 +38,49 @@ const OFFLINE_HTML =
 
 const INDEX_URL = new URL('./index.html', self.location.href).href;
 const ROOT_URL = new URL('./', self.location.href).href;
+const SCOPE_URL = new URL('./', self.location.href);
+
+function scopeRelativePath(url) {
+  const base = SCOPE_URL.pathname;
+  const path = url.pathname;
+  if (path === base || path === base.slice(0, -1)) return '';
+  if (path.indexOf(base) !== 0) return null;
+  return path.slice(base.length);
+}
+
+const SHELL_PATHS = (function () {
+  const set = new Set();
+  PRECACHE_URLS.forEach(function (rel) {
+    try {
+      const u = new URL(rel, SCOPE_URL);
+      const r = scopeRelativePath(u);
+      if (r !== null) set.add(r);
+    } catch (err) {
+      /* ignore malformed precache entry */
+    }
+  });
+  set.add('');
+  set.add('index.html');
+  return set;
+})();
+
+function isKnownShellPath(url) {
+  const rel = scopeRelativePath(url);
+  return rel !== null && SHELL_PATHS.has(rel);
+}
 
 function isStaticAsset(url) {
-  const path = url.pathname;
-  if (path.endsWith('/')) return false;
-  const dot = path.lastIndexOf('.');
-  if (dot === -1) return false;
-  return STATIC_EXTENSIONS.indexOf(path.slice(dot).toLowerCase()) !== -1;
+  const rel = scopeRelativePath(url);
+  if (rel === null || rel === '' || rel.endsWith('/')) return false;
+  const slash = rel.lastIndexOf('/');
+  const name = rel.slice(slash + 1);
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return STATIC_EXTENSIONS.indexOf(name.slice(dot).toLowerCase()) !== -1;
+}
+
+function isCacheablePath(url) {
+  return isKnownShellPath(url) || isStaticAsset(url);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -88,11 +128,12 @@ self.addEventListener('activate', function (event) {
 /* Fetch handlers                                                              */
 /* -------------------------------------------------------------------------- */
 
-function handleNavigation(event) {
+function handleNavigation(event, url) {
   const request = event.request;
+  const canUpdateShell = !!url && isKnownShellPath(url);
 
   const network = fetch(request).then(function (response) {
-    if (response && response.ok) {
+    if (response && response.ok && canUpdateShell) {
       caches.open(CACHE_NAME)
         .then(function (cache) { return cache.put(INDEX_URL, response.clone()); })
         .catch(function () { /* cache write is best-effort */ });
@@ -149,8 +190,10 @@ function handleStatic(event) {
   event.waitUntil(update.then(function () { return undefined; }, function () { return undefined; }));
 }
 
-function handleOtherSameOrigin(event) {
+function handleOtherSameOrigin(event, url) {
   const request = event.request;
+  // Defense in depth: never cache arbitrary same-origin GET responses (e.g. JSON APIs).
+  if (!url || !isCacheablePath(url)) return;
 
   const network = fetch(request).then(function (response) {
     if (response && response.ok && response.type === 'basic') {
@@ -166,7 +209,7 @@ function handleOtherSameOrigin(event) {
     if (fresh) return fresh;
     try {
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(request);
+      const cached = await cache.match(request, { ignoreSearch: true });
       if (cached) return cached;
     } catch (err) {
       /* fall through */
@@ -190,14 +233,19 @@ self.addEventListener('fetch', function (event) {
   if (url.origin !== self.location.origin) return;
 
   if (request.mode === 'navigate') {
-    handleNavigation(event);
+    handleNavigation(event, url);
     return;
   }
   if (isStaticAsset(url)) {
     handleStatic(event);
     return;
   }
-  handleOtherSameOrigin(event);
+  if (isKnownShellPath(url)) {
+    handleOtherSameOrigin(event, url);
+    return;
+  }
+  // Any other same-origin GET (including arbitrary JSON) is left to the network
+  // and never cached by the service worker.
 });
 
 self.addEventListener('message', function (event) {

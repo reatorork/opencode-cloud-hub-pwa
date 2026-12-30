@@ -12,7 +12,8 @@
     backend: 'och.backend',
     autoping: 'och.autoping',
     lastPing: 'och.lastPing',
-    lastPairLink: 'och.lastPairLink'
+    lastPairLink: 'och.lastPairLink',
+    lastPairLinkAt: 'och.lastPairLinkAt'
   };
 
   const GITHUB_API = 'https://api.github.com';
@@ -21,6 +22,7 @@
   const AUTOPING_INTERVAL_MS = 15 * 60 * 1000;
   const PING_TIMEOUT_MS = 15000;
   const PAIR_TIMEOUT_MS = 250000;
+  const PAIR_LINK_TTL_MS = 5 * 60 * 1000;
   const REQUEST_TIMEOUT_MS = 15000;
   const POLL_SLOW_MS = 10000;
   const POLL_FAST_MS = 5000;
@@ -31,6 +33,7 @@
   const ACTIVITY_MAX = 5;
   const ERROR_TOAST_THROTTLE_MS = 30000;
   const PAIR_META_TEXT = 'Действует 5 минут · одноразовая';
+  const CODESPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 
   // ---------------------------------------------------------------------------
   // Small helpers
@@ -139,6 +142,7 @@
   };
 
   let stateKey = 'other';
+  let stateKnown = false;
   let lastUsedAt = null;
 
   let refreshing = false;
@@ -156,8 +160,10 @@
   let autopingEnabled = false;
   let autopingTimer = null;
   let autopingNextAt = 0;
+  let autopingAttemptedUnknown = false;
 
   let pairLink = '';
+  let pairLinkAt = 0;
   let pairMetaOverride = '';
 
   let lastErrorToast = { message: '', at: 0 };
@@ -179,18 +185,74 @@
     const backendInput = $('backend-input');
     if (backendInput) backendInput.value = config.backend;
 
-    pairLink = String(STORE.get(KEYS.lastPairLink, '') || '').trim();
+    // Restore a persisted pair link only while it is still within its 5-minute validity.
+    const storedLink = String(STORE.get(KEYS.lastPairLink, '') || '').trim();
+    const storedAt = parseInt(String(STORE.get(KEYS.lastPairLinkAt, '') || ''), 10);
+    const now = Date.now();
+    if (storedLink && Number.isFinite(storedAt) && storedAt > 0 && now - storedAt < PAIR_LINK_TTL_MS) {
+      pairLink = storedLink;
+      pairLinkAt = storedAt > now ? now : storedAt;
+    } else {
+      pairLink = '';
+      pairLinkAt = 0;
+      STORE.remove(KEYS.lastPairLink);
+      STORE.remove(KEYS.lastPairLinkAt);
+    }
   }
 
   function isConfigured() {
     return !!(config.token && config.codespace);
   }
 
+  function isHttpsUrl(value) {
+    try {
+      const u = new URL(value);
+      return u.protocol === 'https:' && !!u.hostname;
+    } catch (err) {
+      return false;
+    }
+  }
+
   function computeBackend() {
     const manual = String(config.backend || '').trim().replace(/\/+$/, '');
-    if (manual) return manual;
+    // Only use a custom backend when it is a valid https:// URL; otherwise fall back to default.
+    if (manual && /^https:\/\//i.test(manual) && isHttpsUrl(manual)) return manual;
     const cs = String(config.codespace || '').trim();
-    return cs ? 'https://' + cs + '-8080.app.github.dev' : '';
+    if (!cs || !CODESPACE_NAME_RE.test(cs)) return '';
+    return 'https://' + cs + '-8080.app.github.dev';
+  }
+
+  function validateConfigInput(codespace, backend) {
+    if (codespace && !CODESPACE_NAME_RE.test(codespace)) {
+      return {
+        field: 'codespace',
+        error: 'Некорректное имя Codespace: допустимы латинские буквы, цифры, «-» и «_» (до 100 символов).'
+      };
+    }
+    if (backend) {
+      if (!/^https:\/\//i.test(backend)) {
+        return { field: 'backend', error: 'Адрес backend должен начинаться с https://' };
+      }
+      if (/\s/.test(backend)) {
+        return { field: 'backend', error: 'Адрес backend не должен содержать пробелы.' };
+      }
+      if (!isHttpsUrl(backend)) {
+        return {
+          field: 'backend',
+          error: 'Некорректный адрес backend. Пример: https://<codespace>-8080.app.github.dev'
+        };
+      }
+      let parsed = null;
+      try {
+        parsed = new URL(backend);
+      } catch (err) {
+        parsed = null;
+      }
+      if (parsed && (parsed.username || parsed.password)) {
+        return { field: 'backend', error: 'Адрес backend не должен содержать логин или пароль.' };
+      }
+    }
+    return null;
   }
 
   function updateHeader() {
@@ -200,9 +262,10 @@
 
   function resetForNewTarget() {
     lastUsedAt = null;
-    pairLink = '';
-    pairMetaOverride = '';
-    STORE.remove(KEYS.lastPairLink);
+    stateKnown = false;
+    autopingAttemptedUnknown = false;
+    autopingNextAt = 0;
+    clearPairLink();
     applyState('other', 'Нет данных', 'Данные ещё не загружены');
     updateTimer();
     renderPairUI();
@@ -215,6 +278,22 @@
     const token = valueOf('token-input').trim();
     const codespace = valueOf('codespace-input').trim();
     const backend = valueOf('backend-input').trim().replace(/\/+$/, '');
+
+    const validation = validateConfigInput(codespace, backend);
+    if (validation) {
+      showBanner(validation.error);
+      toast(validation.error, 'error');
+      const field = $(validation.field === 'codespace' ? 'codespace-input' : 'backend-input');
+      if (field && typeof field.focus === 'function') {
+        try {
+          field.focus();
+        } catch (err) {
+          /* focus is best-effort */
+        }
+      }
+      renderButtons();
+      return;
+    }
 
     config.token = token;
     config.codespace = codespace;
@@ -492,6 +571,7 @@
       title.textContent = name || 'Codespace';
     }
 
+    stateKnown = !!rawState;
     applyState(norm.key, norm.label, stateDescription(norm.key, rawState));
 
     lastUsedAt = data && typeof data.last_used_at === 'string' && data.last_used_at
@@ -678,6 +758,7 @@
       }
       toast('Запуск Codespace…', 'info');
       logActivity('Запрошен запуск Codespace');
+      stateKnown = true;
       applyState('starting', 'Запускается', 'GitHub поднимает контейнер…');
       fastPollTarget = 'available';
       fastPollUntil = Date.now() + FAST_POLL_MAX_MS;
@@ -725,6 +806,7 @@
       }
       toast('Останавливаем Codespace…', 'info');
       logActivity('Запрошена остановка Codespace');
+      stateKnown = true;
       applyState('stopping', 'Останавливается', 'GitHub останавливает контейнер…');
       fastPollTarget = 'shutdown';
       fastPollUntil = Date.now() + FAST_POLL_MAX_MS;
@@ -801,13 +883,13 @@
       }
       const code = r.data && r.data.error ? ' · ' + r.data.error : '';
       setPingStatus('Ошибка пинга · HTTP ' + r.status);
-      toast('Пинг не удался · HTTP ' + r.status + code, 'error');
+      if (src !== 'auto') toast('Пинг не удался · HTTP ' + r.status + code, 'error');
       logActivity('Ошибка пинга · HTTP ' + r.status);
       return false;
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
       setPingStatus(aborted ? 'Таймаут пинга' : 'Backend недоступен');
-      toast(aborted ? 'Пинг: превышен таймаут 15 с' : 'Пинг: backend недоступен', 'error');
+      if (src !== 'auto') toast(aborted ? 'Пинг: превышен таймаут 15 с' : 'Пинг: backend недоступен', 'error');
       logActivity(aborted ? 'Ошибка пинга · таймаут' : 'Ошибка пинга · сеть');
       return false;
     } finally {
@@ -824,6 +906,18 @@
     if (!autopingNextAt) autopingNextAt = now + AUTOPING_INTERVAL_MS;
     if (now < autopingNextAt) return;
     if (!computeBackend()) return; // wait for configuration; stays due
+    if (stateKey !== 'available') {
+      if (stateKnown || autopingAttemptedUnknown) {
+        // Codespace is not running: skip silently and keep the regular schedule.
+        autopingNextAt = now + AUTOPING_INTERVAL_MS;
+        return;
+      }
+      // State is not known yet: allow exactly one attempt, then rely on state.
+      autopingAttemptedUnknown = true;
+      autopingNextAt = now + AUTOPING_INTERVAL_MS;
+      doPing('auto', false);
+      return;
+    }
     autopingNextAt = now + AUTOPING_INTERVAL_MS;
     doPing('auto', false);
   }
@@ -878,6 +972,19 @@
       statusEl.textContent = 'Отправляем пинг…';
       return;
     }
+    if (stateKey !== 'available' && (stateKnown || autopingAttemptedUnknown)) {
+      const waitNow = Date.now();
+      const waitNext = autopingNextAt || waitNow;
+      const waitRemain = waitNext - waitNow;
+      if (waitRemain > 0) {
+        const waitSec = Math.ceil(waitRemain / 1000);
+        statusEl.textContent = 'Ждём запуск Codespace · проверка через ' +
+          pad2(Math.floor(waitSec / 60)) + ':' + pad2(waitSec % 60);
+      } else {
+        statusEl.textContent = 'Ждём запуск Codespace';
+      }
+      return;
+    }
     const now = Date.now();
     let next = autopingNextAt;
     if (!next) {
@@ -899,7 +1006,58 @@
   // Pair link & copy
   // ---------------------------------------------------------------------------
 
+  function pairRemainingMs(now) {
+    if (!pairLink || !pairLinkAt) return 0;
+    const t = typeof now === 'number' ? now : Date.now();
+    const remaining = pairLinkAt + PAIR_LINK_TTL_MS - t;
+    if (remaining <= 0) return 0;
+    return Math.min(PAIR_LINK_TTL_MS, remaining);
+  }
+
+  function pairValidityText(now) {
+    const remaining = pairRemainingMs(now);
+    if (remaining <= 0) return '';
+    const total = Math.max(1, Math.ceil(remaining / 1000));
+    const mm = Math.floor(total / 60);
+    const ss = total % 60;
+    return 'Действует ещё ' + mm + ':' + pad2(ss) + ' · одноразовая';
+  }
+
+  function clearPairLink() {
+    pairLink = '';
+    pairLinkAt = 0;
+    pairMetaOverride = '';
+    STORE.remove(KEYS.lastPairLink);
+    STORE.remove(KEYS.lastPairLinkAt);
+  }
+
+  function updatePairMeta() {
+    const metaEl = $('pair-meta');
+    if (!metaEl) return;
+    if (pairMetaOverride) {
+      metaEl.textContent = pairMetaOverride;
+      return;
+    }
+    if (pairLink) {
+      metaEl.textContent = pairValidityText() || PAIR_META_TEXT;
+      return;
+    }
+    metaEl.textContent = PAIR_META_TEXT;
+  }
+
+  function tickPairLink() {
+    if (!pairLink) return;
+    if (pairRemainingMs() <= 0) {
+      clearPairLink();
+      renderPairUI();
+      logActivity('Срок pair-ссылки истёк');
+      return;
+    }
+    updatePairMeta();
+  }
+
   function renderPairUI() {
+    if (pairLink && pairRemainingMs() <= 0) clearPairLink();
     const card = $('pair-card');
     const empty = $('pair-empty');
     const busy = $('pair-busy');
@@ -926,7 +1084,7 @@
         card.classList.add('is-visible');
       }
       if (linkEl) linkEl.textContent = pairLink;
-      if (metaEl && !pairMetaOverride) metaEl.textContent = PAIR_META_TEXT;
+      if (metaEl && !pairMetaOverride) metaEl.textContent = pairValidityText() || PAIR_META_TEXT;
       if (copyBtn) copyBtn.disabled = false;
     } else {
       if (card) {
@@ -934,6 +1092,7 @@
         card.classList.remove('is-visible');
       }
       if (empty) empty.hidden = false;
+      if (metaEl && !pairMetaOverride) metaEl.textContent = PAIR_META_TEXT;
       if (copyBtn) copyBtn.disabled = true;
     }
 
@@ -988,8 +1147,18 @@
     try {
       const r = await postJson(base + '/pair', {}, PAIR_TIMEOUT_MS);
       if (r.ok && r.data && typeof r.data.link === 'string' && r.data.link) {
+        const now = Date.now();
+        let createdAt = now;
+        if (typeof r.data.created_at === 'string') {
+          const parsed = Date.parse(r.data.created_at);
+          if (Number.isFinite(parsed) && parsed <= now && now - parsed < PAIR_LINK_TTL_MS) {
+            createdAt = parsed;
+          }
+        }
         pairLink = r.data.link.trim();
+        pairLinkAt = createdAt;
         STORE.set(KEYS.lastPairLink, pairLink);
+        STORE.set(KEYS.lastPairLinkAt, String(pairLinkAt));
         pairMetaOverride = '';
         ok = true;
         toast('Ссылка для подключения готова', 'success');
@@ -1054,6 +1223,13 @@
   }
 
   async function copyPairLink() {
+    if (pairLink && pairRemainingMs() <= 0) {
+      clearPairLink();
+      renderPairUI();
+      toast('Срок pair-ссылки истёк. Запросите новую ссылку.', 'warn');
+      return;
+    }
+    if (pairLink) updatePairMeta();
     const linkEl = $('pair-link');
     const text = (pairLink || (linkEl && linkEl.textContent) || '').trim();
     if (!text) return;
@@ -1068,6 +1244,7 @@
     }
     if (!copied) copied = legacyCopy(text);
     if (copied) {
+      if (pairLink) updatePairMeta();
       toast('Ссылка скопирована', 'success');
       vibrate(12);
       logActivity('Ссылка скопирована');
@@ -1333,6 +1510,7 @@
       STORE.set(KEYS.autoping, autopingEnabled ? '1' : '0');
       if (autopingEnabled) {
         autopingNextAt = 0;
+        autopingAttemptedUnknown = false;
         startAutoping();
         logActivity('Авто-пинг включён');
         toast('Авто-пинг включён · каждые 15 минут', 'info');
@@ -1351,14 +1529,23 @@
         window.addEventListener('beforeinstallprompt', handleBeforeInstall);
       }
       window.addEventListener('appinstalled', handleAppInstalled);
-      window.addEventListener('beforeunload', cleanup);
-      window.addEventListener('unload', cleanup);
+      window.addEventListener('pagehide', cleanup);
     } catch (err) {
       /* non-browser WebView host */
     }
   }
 
+  function isLocalDebugHost() {
+    try {
+      const host = String((window.location && window.location.hostname) || '').toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch (err) {
+      return false;
+    }
+  }
+
   function exposeTestApi() {
+    if (!isLocalDebugHost()) return;
     try {
       window.__och = {
         refreshCodespace: refreshCodespace,
@@ -1412,12 +1599,15 @@
     }
 
     updateTimer();
-    clockTimer = setInterval(updateTimer, 1000);
+    clockTimer = setInterval(function () {
+      updateTimer();
+      tickPairLink();
+    }, 1000);
 
     if (autopingEnabled) startAutoping();
     else updateAutopingUI();
 
-    exposeTestApi();
+    if (isLocalDebugHost()) exposeTestApi();
   }
 
   if (document.readyState === 'loading') {
