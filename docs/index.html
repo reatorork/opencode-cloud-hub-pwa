@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>OpenCode Cloud Hub — пульт управления</title>
+  <meta name="description" content="Мобильный пульт OpenCode Cloud Hub: запуск Codespace, пинг сессии и одноразовая ссылка opencode pair --remote на одном экране.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#09090B">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Cloud Hub">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body data-state="other">
+
+  <div class="bg-fx" aria-hidden="true">
+    <div class="bg-glow bg-glow--a"></div>
+    <div class="bg-glow bg-glow--b"></div>
+    <div class="bg-noise"></div>
+  </div>
+
+  <div class="app">
+
+    <header class="app-header">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 44 44" aria-hidden="true" focusable="false">
+          <rect x="1" y="1" width="42" height="42" rx="12" fill="rgba(52,211,153,0.08)" stroke="rgba(52,211,153,0.3)" stroke-width="1.5"/>
+          <path d="M14 16.5 20.5 22 14 27.5" fill="none" stroke="#34D399" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M24 28.5h7" fill="none" stroke="#34D399" stroke-width="2.6" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-copy">
+          <p class="eyebrow">Пульт управления</p>
+          <h1 class="brand-title">OpenCode Cloud Hub</h1>
+        </div>
+      </div>
+      <button id="install-btn" class="btn btn--ghost btn--sm" type="button" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span>Установить</span>
+      </button>
+    </header>
+
+    <main class="app-main">
+
+      <noscript>
+        <div class="noscript-banner" role="alert">Пульту нужен JavaScript — включите его и обновите страницу.</div>
+      </noscript>
+
+      <section id="settings-panel" class="card settings is-open">
+        <button type="button" id="settings-toggle" class="settings-toggle" aria-expanded="true" aria-controls="settings-body" aria-label="Подключение">
+          <span class="settings-toggle-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          </span>
+          <span class="settings-toggle-text">
+            <span class="micro-label">Настройки</span>
+            <span class="settings-toggle-title">Подключение</span>
+          </span>
+          <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <div class="settings-body" id="settings-body">
+          <form id="config-form" autocomplete="off" novalidate>
+            <div class="settings-fields">
+
+              <div class="field-group">
+                <label class="field-label" for="token-input">Токен GitHub</label>
+                <input class="field field--mono" id="token-input" name="token" type="password" placeholder="github_pat_…" spellcheck="false" aria-describedby="token-hint">
+                <p class="field-hint" id="token-hint">Classic или fine-grained · остаётся только в этом браузере</p>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="codespace-input">Имя Codespace</label>
+                <input class="field field--mono" id="codespace-input" name="codespace" type="text" placeholder="имя-codespace" spellcheck="false">
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="backend-input">Адрес бэкенда</label>
+                <input class="field field--mono" id="backend-input" name="backend" type="text" inputmode="url" placeholder="https://имя-8080.app.github.dev" spellcheck="false" aria-describedby="backend-hint">
+                <p class="field-hint" id="backend-hint">Необязательно · по умолчанию https://&lt;имя&gt;-8080.app.github.dev</p>
+              </div>
+
+              <button id="save-config-btn" class="btn btn--primary btn--xl" type="submit">Сохранить</button>
+
+              <button id="discover-btn" class="btn btn--ghost" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/></svg>
+                <span>Найти Codespaces</span>
+              </button>
+
+              <div id="discover-results" class="discover-results" aria-live="polite"></div>
+
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <div id="connection-banner" class="banner" role="alert" hidden></div>
+
+      <section id="dash" class="dash" hidden>
+
+        <section class="card hero">
+          <div class="hero-top">
+            <p class="micro-label">Статус стенда</p>
+            <button id="refresh-btn" class="icon-btn" type="button" aria-label="Обновить статус">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <h2 id="codespace-title" class="hero-title">—</h2>
+          <div id="state-badge" class="state-badge" data-state="other" aria-live="polite">
+            <span id="state-dot" class="state-dot"></span>
+            <span id="state-label" class="state-label">Проверяем…</span>
+          </div>
+          <p id="state-sub" class="hero-sub">Обновление каждые 10 секунд</p>
+        </section>
+
+        <section class="card timer-card">
+          <div class="timer-head">
+            <p id="timer-label" class="micro-label">Запас сессии</p>
+            <span class="timer-cap">240 мин</span>
+          </div>
+          <p id="timer-value" class="timer-value">4:00:00</p>
+          <div id="session-progress" class="progress" role="progressbar" aria-labelledby="timer-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+            <div id="session-progress-fill" class="progress-fill"></div>
+          </div>
+          <div class="timer-meta">
+            <span class="timer-meta-k">Последняя активность</span>
+            <span id="last-used" class="mono">—</span>
+          </div>
+        </section>
+
+        <div class="actions" role="group" aria-label="Управление Codespace">
+          <button id="start-btn" class="btn btn--primary btn--xl" type="button" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.7 5.4 18.6 12 8.7 18.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            <span>Запустить Codespace</span>
+          </button>
+          <div class="actions-row">
+            <button id="stop-btn" class="btn btn--danger btn--xl" type="button" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="7" y="7" width="10" height="10" rx="2.4" fill="currentColor"/></svg>
+              <span>Остановить</span>
+            </button>
+            <button id="ping-btn" class="btn btn--ghost btn--xl" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12h3.6l2.3-6.4 4.2 12.8 2.3-6.4H21"/></svg>
+              <span>Пинг</span>
+            </button>
+          </div>
+        </div>
+
+        <section class="card pair-section">
+          <p class="micro-label">Opencode pair</p>
+          <h3 class="card-title">Сопряжение с OpenCode</h3>
+          <p class="card-sub">Одноразовая ссылка на 5 минут — откройте её в OpenCode на компьютере.</p>
+          <button id="pair-btn" class="btn btn--white btn--xl" type="button" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span>Запустить opencode pair --remote</span>
+          </button>
+          <div id="pair-empty" class="pair-empty">
+            <p class="pair-empty-title">Ссылки пока нет</p>
+            <p class="pair-empty-sub">Нажмите кнопку — стенд выполнит <code>opencode pair --remote</code> и покажет здесь одноразовую ссылку.</p>
+          </div>
+          <div id="pair-busy" class="pair-busy" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span class="pair-busy-text">
+              <span class="pair-busy-title">Генерируем ссылку…</span>
+              <span class="pair-busy-sub">Первый запуск может занять до 3 минут</span>
+            </span>
+          </div>
+          <div id="pair-card" class="pair-card" hidden>
+            <p class="micro-label micro-label--emerald">Ссылка для OpenCode</p>
+            <p id="pair-link" class="pair-link"></p>
+            <p id="pair-meta" class="pair-meta">Действует 5 минут · одноразовая</p>
+            <button id="copy-link-btn" class="btn btn--primary btn--xl" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>Скопировать ссылку</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="card keepalive">
+          <h3 class="card-title">Поддержание сессии</h3>
+          <p class="card-sub">Пинг отмечает активность в Codespace — стенд не остановится по простою.</p>
+          <label class="switch-row">
+            <span class="switch-label">Авто-пинг каждые 15 минут</span>
+            <span class="switch">
+              <input type="checkbox" id="autoping-toggle" class="switch-input">
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </span>
+          </label>
+          <div class="kl-stats">
+            <div class="kl-row">
+              <span class="kl-k">Следующий пинг</span>
+              <span id="autoping-status" class="kl-v mono">Выключен</span>
+            </div>
+            <div class="kl-row">
+              <span class="kl-k">Последний пинг</span>
+              <span id="ping-status" class="kl-v mono">Не отправлялся</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card activity-card">
+          <h3 class="card-title">Журнал</h3>
+          <ul id="activity-list" class="activity-list"></ul>
+        </section>
+
+      </section>
+
+    </main>
+
+    <footer class="app-footer">
+      <p>5 минут на ссылку · 240 минут сессии</p>
+      <p class="app-footer-year">OpenCode Cloud Hub · <span id="year">2026</span></p>
+    </footer>
+
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+</body>
+</html>
