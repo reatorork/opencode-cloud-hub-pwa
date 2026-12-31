@@ -1,5 +1,5 @@
 /* OpenCode Cloud Hub — service worker (vanilla, no build step).
-   - precaches the app shell into och-shell-v4
+   - precaches the app shell into och-shell-v5 (includes qr.js for offline pair QR)
    - navigations: network-first, fallback to cached index.html
    - same-origin static assets: cache-first with background update
    - same-origin caching is limited to known shell paths and static asset types;
@@ -7,12 +7,13 @@
    - only same-origin GET requests are handled; cross-origin (GitHub API, helper backend)
      and non-GET requests are never intercepted or cached. */
 
-const CACHE_NAME = 'och-shell-v4';
+const CACHE_NAME = 'och-shell-v5';
 const PRECACHE_URLS = [
   './',
   './index.html',
   './style.css',
   './app.js',
+  './qr.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png'

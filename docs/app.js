@@ -6,18 +6,33 @@
   // Constants
   // ---------------------------------------------------------------------------
 
+  const APP_VERSION = '1.2.0';
+
   const KEYS = {
     token: 'och.token',
     codespace: 'och.codespace',
     backend: 'och.backend',
     autoping: 'och.autoping',
     lastPing: 'och.lastPing',
+    lastPingMs: 'och.lastPingMs',
+    pingStats: 'och.pingStats',
     lastPairLink: 'och.lastPairLink',
     lastPairLinkAt: 'och.lastPairLinkAt',
     preconfigVersion: 'och.preconfigVersion'
   };
 
   const GITHUB_API = 'https://api.github.com';
+  const REPO_URL = 'https://github.com/reatorork/opencode-cloud-hub';
+  const FRESH_JUST_NOW_MS = 5000;
+  const DIAG_HEALTH_TIMEOUT_MS = 4000;
+  const DIAG_STATUS_TIMEOUT_MS = 5000;
+  const TOKEN_CHECK_TIMEOUT_MS = 10000;
+  const PULL_START_SLOP_PX = 6;
+  const PULL_THRESHOLD_PX = 70;
+  const PULL_MAX_PX = 90;
+  const PULL_RESET_DELAY_MS = 300;
+  const QR_CANVAS_SIZE = 220;
+  const QR_QUIET_MODULES = 4;
   const TIMER_BUDGET_SECONDS = 240 * 60;
   const LOW_TIME_SECONDS = 15 * 60;
   const AUTOPING_INTERVAL_MS = 15 * 60 * 1000;
@@ -90,6 +105,29 @@
     } catch (err) {
       return d.toLocaleString();
     }
+  }
+
+  function fmtAgo(elapsedMs) {
+    const ms = Math.max(0, Number(elapsedMs) || 0);
+    if (ms < FRESH_JUST_NOW_MS) return 'обновлено только что';
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return 'обновлено ' + sec + ' с назад';
+    const min = Math.floor(sec / 60);
+    return 'обновлено ' + min + ' мин назад';
+  }
+
+  function fmtUptime(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (total < 60) return total + ' с';
+    if (total < 3600) return Math.floor(total / 60) + ' мин';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    return h + ' ч ' + m + ' мин';
+  }
+
+  function todayKey(date) {
+    const d = date || new Date();
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
   }
 
   function vibrate(pattern) {
@@ -260,6 +298,36 @@
 
   let lastErrorToast = { message: '', at: 0 };
   let deferredInstallPrompt = null;
+
+  // v1.2.0 freshness / diagnostics / offline / refresh state
+  let lastUpdatedAt = 0;
+  let lastDiagAt = 0;
+  let diagInFlight = false;
+  let diagRanOnce = false;
+  let refreshUiDepth = 0;
+  let refreshNetworkError = false;
+  let refreshAllInFlight = false;
+
+  // Pull-to-refresh state
+  let pullStartY = null;
+  let pullActive = false;
+  let pullDelta = 0;
+  let pullBusy = false;
+
+  // Token check state
+  let tokenChecking = false;
+
+  // Pair QR / Wake Lock state
+  let pairQrLink = '';
+  let wakeLockSentinel = null;
+  let wakeLockPending = false;
+  let wakeLockHeld = false;
+
+  // PWA update state
+  let swRegistration = null;
+  let swReloading = false;
+  let swReloadScheduled = false;
+  let swUpdateBannerShown = false;
 
   // ---------------------------------------------------------------------------
   // Configuration / backend
@@ -460,6 +528,7 @@
     if (!container) return;
     const kinds = { success: true, error: true, info: true, warn: true };
     const kind = kinds[type] ? type : 'info';
+    if (kind === 'error') vibrate([12, 30, 12]);
     const el = document.createElement('div');
     el.className = 'toast toast--' + kind;
     el.setAttribute('role', 'status');
@@ -513,8 +582,10 @@
     banner.textContent = '';
   }
 
-  function reportGitHubError(message) {
-    showBanner(message);
+  function reportGitHubError(message, opts) {
+    // skipBanner is used for offline (network) failures: #offline-banner reports those
+    // instead, so the two banners do not double up.
+    if (!(opts && opts.skipBanner)) showBanner(message);
     const now = Date.now();
     if (now - lastErrorToast.at >= ERROR_TOAST_THROTTLE_MS || lastErrorToast.message !== message) {
       lastErrorToast = { message: message, at: now };
@@ -524,8 +595,8 @@
   }
 
   function githubErrorText(status) {
-    if (status === 401) return 'GitHub: токен недействителен или просрочен (401). Обновите токен в настройках.';
-    if (status === 403) return 'GitHub: недостаточно прав (403). Нужен токен с доступом к Codespaces.';
+    if (status === 401) return 'Токен недействителен или истёк. Обновите GitHub PAT в настройках.';
+    if (status === 403) return 'Нет доступа (403). Проверьте scope codespace у токена.';
     if (status === 404) return 'Codespace не найден (404). Проверьте имя в настройках.';
     if (status === 422) return 'GitHub отклонил запрос (422). Проверьте имя Codespace.';
     if (status === 429) return 'GitHub API: слишком много запросов (429). Подождите немного.';
@@ -699,10 +770,69 @@
       : null;
     updateTimer();
 
+    const metaEl = $('codespace-meta');
+    if (metaEl) {
+      let machine = '';
+      if (data && data.machine && typeof data.machine === 'object') {
+        machine = String(data.machine.display_name || data.machine.name || '');
+      } else if (data && typeof data.machine === 'string') {
+        machine = data.machine;
+      }
+      const location = data && data.location ? String(data.location) : '';
+      const metaText = [machine, location].filter(Boolean).join(' · ');
+      metaEl.textContent = metaText;
+      metaEl.hidden = !metaText;
+    }
+
     if (fastPollTarget && stateKey === fastPollTarget) {
       fastPollTarget = null;
       pollIntervalMs = POLL_SLOW_MS;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Freshness, offline banner, refresh-all
+  // ---------------------------------------------------------------------------
+
+  function beginRefreshUI() {
+    refreshUiDepth += 1;
+    if (refreshUiDepth !== 1) return;
+    if (document.body) document.body.classList.add('is-refreshing');
+    setBtnLoading($('refresh-btn'), true);
+  }
+
+  function endRefreshUI() {
+    if (refreshUiDepth > 0) refreshUiDepth -= 1;
+    if (refreshUiDepth !== 0) return;
+    if (document.body) document.body.classList.remove('is-refreshing');
+    setBtnLoading($('refresh-btn'), false);
+  }
+
+  function updateFreshness() {
+    const lastEl = $('last-updated');
+    if (lastEl) {
+      lastEl.textContent = lastUpdatedAt ? fmtAgo(Date.now() - lastUpdatedAt) : 'Ожидание данных…';
+    }
+    const diagEl = $('diag-updated');
+    if (diagEl) {
+      diagEl.textContent = lastDiagAt
+        ? 'обновлено ' + fmtClockSec(new Date(lastDiagAt))
+        : '—';
+    }
+  }
+
+  function isNavigatorOffline() {
+    try {
+      return navigator.onLine === false;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function syncOfflineBanner() {
+    const el = $('offline-banner');
+    if (!el) return;
+    el.hidden = !(isNavigatorOffline() || refreshNetworkError);
   }
 
   async function refreshCodespace() {
@@ -712,6 +842,7 @@
     }
     if (refreshing) return null;
     refreshing = true;
+    beginRefreshUI();
     try {
       const r = await apiRequest('/user/codespaces/' + encodeURIComponent(config.codespace), { method: 'GET' });
       if (!r.ok) {
@@ -722,21 +853,60 @@
         reportGitHubError('GitHub API вернул неожиданный ответ.');
         return null;
       }
+      refreshNetworkError = false;
+      syncOfflineBanner();
       hideBanner();
       lastErrorToast = { message: '', at: 0 };
+      lastUpdatedAt = Date.now();
+      updateFreshness();
       applyCodespaceData(r.data);
+      if (!diagRanOnce) {
+        diagRanOnce = true;
+        runDiagnostics();
+      }
       return r.data;
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
-      reportGitHubError(
-        aborted
-          ? 'GitHub API не ответил вовремя (таймаут 15 с).'
-          : 'Нет связи с GitHub API. Проверьте интернет.'
-      );
+      if (aborted) {
+        reportGitHubError('GitHub API не ответил вовремя (таймаут 15 с).');
+      } else {
+        // Network failure: #offline-banner takes over from #connection-banner.
+        refreshNetworkError = true;
+        syncOfflineBanner();
+        reportGitHubError('Нет связи с GitHub API. Проверьте интернет.', { skipBanner: true });
+      }
       return null;
     } finally {
       refreshing = false;
+      endRefreshUI();
     }
+  }
+
+  async function refreshAll() {
+    if (refreshAllInFlight) return;
+    refreshAllInFlight = true;
+    beginRefreshUI();
+    try {
+      await refreshCodespace();
+      await runDiagnostics();
+    } catch (err) {
+      /* refreshAll never rejects */
+    } finally {
+      refreshAllInFlight = false;
+      endRefreshUI();
+    }
+  }
+
+  function handleOnline() {
+    refreshNetworkError = false;
+    syncOfflineBanner();
+    if (!isConfigured()) return;
+    toast('Соединение восстановлено', 'success');
+    refreshAll();
+  }
+
+  function handleOffline() {
+    syncOfflineBanner();
   }
 
   function scheduleNextPoll(delay) {
@@ -764,13 +934,7 @@
   }
 
   async function manualRefresh() {
-    const btn = $('refresh-btn');
-    setBtnLoading(btn, true);
-    try {
-      await refreshCodespace();
-    } finally {
-      setBtnLoading(btn, false);
-    }
+    await refreshAll();
   }
 
   function updateTimer() {
@@ -845,6 +1009,11 @@
     const pairBtn = $('pair-btn');
     if (pairBtn) {
       pairBtn.disabled = !configured || busy || stateKey !== 'available' || pairInFlight;
+    }
+    const shareBtn = $('share-link-btn');
+    if (shareBtn) {
+      const hasValidLink = !!(pairLink && pairRemainingMs() > 0 && !pairInFlight);
+      shareBtn.disabled = !hasValidLink;
     }
   }
 
@@ -962,9 +1131,45 @@
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
+  function getLastPingMsValue() {
+    const raw = STORE.get(KEYS.lastPingMs, '');
+    if (raw === '' || raw === null || raw === undefined) return null;
+    const n = parseInt(String(raw), 10);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function readPingStats() {
+    const today = todayKey();
+    try {
+      const raw = STORE.get(KEYS.pingStats, '');
+      if (!raw) return { day: today, count: 0 };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.day !== today) {
+        return { day: today, count: 0 };
+      }
+      const count = Math.max(0, Math.floor(Number(parsed.count) || 0));
+      return { day: today, count: count };
+    } catch (err) {
+      return { day: today, count: 0 };
+    }
+  }
+
+  function recordPingSuccess(latency) {
+    const stats = readPingStats();
+    const next = { day: stats.day, count: stats.count + 1 };
+    STORE.set(KEYS.pingStats, JSON.stringify(next));
+    STORE.set(KEYS.lastPingMs, String(Math.max(0, Math.round(Number(latency) || 0))));
+  }
+
   function initPingStatus() {
     const last = getLastPingMs();
-    if (last) setPingStatus('Последний пинг · ' + fmtClockSec(new Date(last)));
+    if (!last) return;
+    const ms = getLastPingMsValue();
+    if (ms === null) {
+      setPingStatus('Последний пинг · ' + fmtClockSec(new Date(last)));
+    } else {
+      setPingStatus('Последний пинг ' + fmtClockSec(new Date(last)) + ' · ' + ms + ' мс');
+    }
   }
 
   async function doPing(source, manual) {
@@ -991,6 +1196,7 @@
       if (ok) {
         const now = Date.now();
         STORE.set(KEYS.lastPing, String(now));
+        recordPingSuccess(latency);
         setPingStatus('Пинг отправлен · ' + fmtClockSec(new Date(now)) + ' · ' + latency + ' мс');
         if (autopingEnabled) autopingNextAt = now + AUTOPING_INTERVAL_MS;
         logActivity((src === 'auto' ? 'Авто-пинг' : 'Пинг') + ' отправлен · ' + latency + ' мс');
@@ -1084,26 +1290,23 @@
       statusEl.textContent = 'Авто-пинг выключен';
       return;
     }
-    if (!computeBackend()) {
-      statusEl.textContent = 'Авто-пинг включён · укажите подключение';
-      return;
-    }
-    if (pingInFlight) {
-      statusEl.textContent = 'Отправляем пинг…';
-      return;
-    }
+    const suffix = ' · сегодня ' + readPingStats().count;
+    statusEl.textContent = autopingStatusBase() + suffix;
+  }
+
+  function autopingStatusBase() {
+    if (!computeBackend()) return 'Авто-пинг включён · укажите подключение';
+    if (pingInFlight) return 'Отправляем пинг…';
     if (stateKey !== 'available' && (stateKnown || autopingAttemptedUnknown)) {
       const waitNow = Date.now();
       const waitNext = autopingNextAt || waitNow;
       const waitRemain = waitNext - waitNow;
       if (waitRemain > 0) {
         const waitSec = Math.ceil(waitRemain / 1000);
-        statusEl.textContent = 'Ждём запуск Codespace · проверка через ' +
+        return 'Ждём запуск Codespace · проверка через ' +
           pad2(Math.floor(waitSec / 60)) + ':' + pad2(waitSec % 60);
-      } else {
-        statusEl.textContent = 'Ждём запуск Codespace';
       }
-      return;
+      return 'Ждём запуск Codespace';
     }
     const now = Date.now();
     let next = autopingNextAt;
@@ -1112,14 +1315,11 @@
       next = last ? last + AUTOPING_INTERVAL_MS : now;
     }
     const remain = next - now;
-    if (remain <= 0) {
-      statusEl.textContent = 'Следующий пинг: сейчас';
-      return;
-    }
+    if (remain <= 0) return 'Следующий пинг: сейчас';
     const totalSec = Math.ceil(remain / 1000);
     const mm = Math.floor(totalSec / 60);
     const ss = totalSec % 60;
-    statusEl.textContent = 'Следующий пинг через ' + pad2(mm) + ':' + pad2(ss);
+    return 'Следующий пинг через ' + pad2(mm) + ':' + pad2(ss);
   }
 
   // ---------------------------------------------------------------------------
@@ -1176,6 +1376,136 @@
     updatePairMeta();
   }
 
+  // Renders the pair link as a QR code on #pair-qr using window.qrcode (docs/qr.js).
+  // Falls back to hiding #pair-qr-wrap when the generator or the canvas is unavailable.
+  function renderPairQr(link) {
+    const wrap = $('pair-qr-wrap');
+    const canvas = $('pair-qr');
+    const usable = typeof link === 'string' && isHttpsUrl(link) &&
+      typeof window.qrcode === 'function' && !!canvas &&
+      typeof canvas.getContext === 'function';
+    if (!usable) {
+      pairQrLink = '';
+      if (wrap) wrap.hidden = true;
+      return false;
+    }
+    try {
+      const qr = window.qrcode(0, 'M');
+      qr.addData(link);
+      qr.make();
+      const count = typeof qr.getModuleCount === 'function' ? qr.getModuleCount() : 0;
+      if (!count) throw new Error('qr module count unavailable');
+      const size = QR_CANVAS_SIZE;
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('2d context unavailable');
+      const total = count + QR_QUIET_MODULES * 2;
+      const scale = size / total;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#09090B';
+      for (let row = 0; row < count; row += 1) {
+        for (let col = 0; col < count; col += 1) {
+          if (!qr.isDark(row, col)) continue;
+          const x1 = Math.floor((col + QR_QUIET_MODULES) * scale);
+          const y1 = Math.floor((row + QR_QUIET_MODULES) * scale);
+          const x2 = Math.floor((col + QR_QUIET_MODULES + 1) * scale);
+          const y2 = Math.floor((row + QR_QUIET_MODULES + 1) * scale);
+          ctx.fillRect(x1, y1, Math.max(1, x2 - x1), Math.max(1, y2 - y1));
+        }
+      }
+      pairQrLink = link;
+      if (wrap) wrap.hidden = false;
+      return true;
+    } catch (err) {
+      pairQrLink = '';
+      if (wrap) wrap.hidden = true;
+      return false;
+    }
+  }
+
+  function isPairLinkVisible() {
+    if (!pairLink || pairRemainingMs() <= 0 || pairInFlight) return false;
+    if (document.hidden === true || document.visibilityState === 'hidden') return false;
+    const card = $('pair-card');
+    if (card && card.hidden) return false;
+    return true;
+  }
+
+  // Wake Lock is strictly best-effort: silently no-op where the API is absent (WebView).
+  function syncWakeLock() {
+    const note = $('pair-wake-note');
+    try {
+      const api = typeof navigator !== 'undefined' && navigator && navigator.wakeLock &&
+        typeof navigator.wakeLock.request === 'function' ? navigator.wakeLock : null;
+      const want = !!api && isPairLinkVisible();
+      if (!want) {
+        if (wakeLockSentinel) {
+          const old = wakeLockSentinel;
+          wakeLockSentinel = null;
+          wakeLockHeld = false;
+          try {
+            const p = old.release();
+            if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
+          } catch (err) {
+            /* ignore */
+          }
+        }
+        if (note) note.hidden = true;
+        return;
+      }
+      if (wakeLockSentinel || wakeLockPending) {
+        if (note) note.hidden = !wakeLockHeld;
+        return;
+      }
+      wakeLockPending = true;
+      let request;
+      try {
+        request = api.request('screen');
+      } catch (err) {
+        wakeLockPending = false;
+        if (note) note.hidden = true;
+        return;
+      }
+      Promise.resolve(request).then(function (sentinel) {
+        wakeLockPending = false;
+        if (!sentinel || !isPairLinkVisible()) {
+          if (sentinel && typeof sentinel.release === 'function') {
+            try {
+              const p = sentinel.release();
+              if (p && typeof p.catch === 'function') p.catch(function () {});
+            } catch (err) {
+              /* ignore */
+            }
+          }
+          if (note) note.hidden = true;
+          return;
+        }
+        wakeLockSentinel = sentinel;
+        wakeLockHeld = true;
+        if (note) note.hidden = false;
+        if (typeof sentinel.addEventListener === 'function') {
+          sentinel.addEventListener('release', function () {
+            if (wakeLockSentinel === sentinel) {
+              wakeLockSentinel = null;
+              wakeLockHeld = false;
+              if (note) note.hidden = true;
+            }
+          });
+        }
+      }, function () {
+        wakeLockPending = false;
+        wakeLockHeld = false;
+        if (note) note.hidden = true;
+      });
+    } catch (err) {
+      wakeLockPending = false;
+      wakeLockHeld = false;
+      if (note) note.hidden = true;
+    }
+  }
+
   function renderPairUI() {
     if (pairLink && pairRemainingMs() <= 0) clearPairLink();
     const card = $('pair-card');
@@ -1184,6 +1514,8 @@
     const linkEl = $('pair-link');
     const metaEl = $('pair-meta');
     const copyBtn = $('copy-link-btn');
+    const shareBtn = $('share-link-btn');
+    const qrWrap = $('pair-qr-wrap');
 
     if (busy) busy.hidden = !pairInFlight;
 
@@ -1194,6 +1526,10 @@
         card.classList.remove('is-visible');
       }
       if (copyBtn) copyBtn.disabled = true;
+      if (shareBtn) shareBtn.disabled = true;
+      if (qrWrap) qrWrap.hidden = true;
+      pairQrLink = '';
+      syncWakeLock();
       return;
     }
 
@@ -1206,6 +1542,8 @@
       if (linkEl) linkEl.textContent = pairLink;
       if (metaEl && !pairMetaOverride) metaEl.textContent = pairValidityText() || PAIR_META_TEXT;
       if (copyBtn) copyBtn.disabled = false;
+      if (shareBtn) shareBtn.disabled = false;
+      renderPairQr(pairLink);
     } else {
       if (card) {
         card.hidden = true;
@@ -1214,9 +1552,13 @@
       if (empty) empty.hidden = false;
       if (metaEl && !pairMetaOverride) metaEl.textContent = PAIR_META_TEXT;
       if (copyBtn) copyBtn.disabled = true;
+      if (shareBtn) shareBtn.disabled = true;
+      pairQrLink = '';
+      if (qrWrap) qrWrap.hidden = true;
     }
 
     if (metaEl && pairMetaOverride) metaEl.textContent = pairMetaOverride;
+    syncWakeLock();
   }
 
   function sanitizePairDetail(detail) {
@@ -1373,6 +1715,34 @@
     }
   }
 
+  async function sharePairLink() {
+    if (!pairLink || pairRemainingMs() <= 0) {
+      if (pairLink) {
+        clearPairLink();
+        renderPairUI();
+        toast('Срок pair-ссылки истёк. Запросите новую ссылку.', 'warn');
+      }
+      return;
+    }
+    vibrate(10);
+    const link = pairLink;
+    if (typeof navigator !== 'undefined' && navigator && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'OpenCode Cloud Hub',
+          text: 'Подключение к OpenCode',
+          url: link
+        });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        await copyPairLink();
+        return;
+      }
+    }
+    await copyPairLink();
+  }
+
   // ---------------------------------------------------------------------------
   // Discovery of Codespaces
   // ---------------------------------------------------------------------------
@@ -1500,8 +1870,422 @@
   }
 
   // ---------------------------------------------------------------------------
-  // PWA: service worker, install prompt, year
+  // Diagnostics card
   // ---------------------------------------------------------------------------
+
+  function diagSet(id, text, tone) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text;
+    el.dataset.tone = tone;
+  }
+
+  function abortableFetch(url, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    return fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store'
+    }).then(function (res) {
+      return res.text().catch(function () { return ''; }).then(function (text) {
+        let json = null;
+        if (text) {
+          try {
+            json = JSON.parse(text);
+          } catch (err) {
+            json = null;
+          }
+        }
+        return { ok: res.ok, status: res.status, json: json };
+      });
+    }).finally(function () {
+      clearTimeout(timer);
+    });
+  }
+
+  async function runDiagnostics() {
+    if (diagInFlight) return;
+    diagInFlight = true;
+    try {
+      const base = computeBackend();
+      if (!base) {
+        diagSet('diag-backend', '—', 'idle');
+        diagSet('diag-helper', '—', 'idle');
+        diagSet('diag-port', '—', 'idle');
+        return;
+      }
+      const nowFn = typeof performance !== 'undefined' && performance.now
+        ? function () { return performance.now(); }
+        : function () { return Date.now(); };
+      const started = nowFn();
+      let health = null;
+      try {
+        health = await abortableFetch(base + '/health', DIAG_HEALTH_TIMEOUT_MS);
+      } catch (err) {
+        health = null;
+      }
+      if (!health) {
+        // Network error, timeout, or CORS/HTML response from an unpublished/private port.
+        diagSet('diag-backend', 'недоступен', 'bad');
+        diagSet('diag-helper', '—', 'idle');
+        diagSet('diag-port', 'недоступен или не опубликован', 'bad');
+        lastDiagAt = Date.now();
+        updateFreshness();
+        return;
+      }
+      const ms = Math.max(0, Math.round(nowFn() - started));
+      if (!health.ok) {
+        diagSet('diag-backend', 'HTTP ' + health.status, 'bad');
+        diagSet('diag-helper', '—', 'idle');
+        diagSet('diag-port', '—', 'idle');
+        lastDiagAt = Date.now();
+        updateFreshness();
+        return;
+      }
+      if (!health.json || typeof health.json !== 'object' || health.json.ok !== true) {
+        // 200 with HTML (private port page) or unexpected JSON: treat as unavailable.
+        diagSet('diag-backend', 'недоступен', 'bad');
+        diagSet('diag-helper', '—', 'idle');
+        diagSet('diag-port', 'недоступен или не опубликован', 'bad');
+        lastDiagAt = Date.now();
+        updateFreshness();
+        return;
+      }
+      diagSet('diag-backend', 'доступен · ' + ms + ' мс', 'ok');
+      let statusRes = null;
+      try {
+        statusRes = await abortableFetch(base + '/status', DIAG_STATUS_TIMEOUT_MS);
+      } catch (err) {
+        statusRes = null;
+      }
+      if (statusRes && statusRes.ok && statusRes.json && typeof statusRes.json === 'object') {
+        const service = typeof statusRes.json.service === 'string' && statusRes.json.service
+          ? statusRes.json.service
+          : 'helper';
+        diagSet('diag-helper', service + ' · uptime ' + fmtUptime(statusRes.json.uptime_seconds), 'ok');
+        diagSet('diag-port', '8080 опубликован', 'ok');
+      } else {
+        diagSet('diag-helper', '—', 'idle');
+        diagSet('diag-port', 'не опубликован', 'bad');
+      }
+      lastDiagAt = Date.now();
+      updateFreshness();
+    } catch (err) {
+      /* diagnostics must never surface unhandled errors */
+    } finally {
+      diagInFlight = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Token check & repo link
+  // ---------------------------------------------------------------------------
+
+  function setTokenCheckStatus(text, tone) {
+    const el = $('token-check-status');
+    if (!el) return;
+    el.textContent = text;
+    el.dataset.tone = tone;
+  }
+
+  async function checkToken() {
+    if (tokenChecking) return;
+    const btn = $('check-token-btn');
+    const token = String(config.token || valueOf('token-input') || '').trim();
+    if (!token) {
+      setTokenCheckStatus('Сначала укажите GitHub-токен', 'warn');
+      return;
+    }
+    tokenChecking = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Проверяем…';
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(function () { controller.abort(); }, TOKEN_CHECK_TIMEOUT_MS);
+      let res;
+      try {
+        res = await fetch(GITHUB_API + '/user', {
+          method: 'GET',
+          headers: githubHeaders(token),
+          signal: controller.signal,
+          cache: 'no-store'
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (res.status === 200) {
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (err) {
+          data = null;
+        }
+        const login = data && typeof data.login === 'string' ? data.login : '';
+        let scopesRaw = null;
+        try {
+          if (res.headers && typeof res.headers.get === 'function') {
+            scopesRaw = res.headers.get('x-oauth-scopes');
+          }
+        } catch (err) {
+          scopesRaw = null;
+        }
+        const scopesKnown = typeof scopesRaw === 'string' && scopesRaw.trim() !== '';
+        let text = '✓ Токен действителен' + (login ? ' · ' + login : '');
+        let tone = 'ok';
+        if (scopesKnown) {
+          if (/(^|[\s,])codespace($|[\s,])/i.test(scopesRaw)) {
+            text += ' · scope codespace есть';
+          } else {
+            text += ' · нет scope codespace';
+            tone = 'warn';
+          }
+        }
+        setTokenCheckStatus(text, tone);
+      } else if (res.status === 401) {
+        setTokenCheckStatus('✗ Токен недействителен или истёк (401)', 'bad');
+      } else if (res.status === 403) {
+        setTokenCheckStatus('✗ Нет доступа (403)', 'bad');
+      } else {
+        setTokenCheckStatus('✗ GitHub ответил HTTP ' + res.status, 'warn');
+      }
+    } catch (err) {
+      setTokenCheckStatus('Нет связи с GitHub', 'bad');
+    } finally {
+      tokenChecking = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Проверить токен';
+      }
+    }
+  }
+
+  function openRepo() {
+    try {
+      const a = document.createElement('a');
+      a.href = REPO_URL;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      toast('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443', 'info');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pull-to-refresh
+  // ---------------------------------------------------------------------------
+
+  function isFormControlTarget(target) {
+    let node = target;
+    let depth = 0;
+    while (node && node !== document && depth < 40) {
+      depth += 1;
+      if (node.nodeType === 1) {
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
+            tag === 'OPTION' || tag === 'BUTTON' || tag === 'A') {
+          return true;
+        }
+        if (node.isContentEditable === true) return true;
+        if (node.classList &&
+            (node.classList.contains('switch') || node.classList.contains('toggle'))) {
+          return true;
+        }
+      }
+      node = node.parentNode;
+    }
+    return false;
+  }
+
+  function canStartPull(target) {
+    if (pullBusy) return false;
+    const dash = $('dash');
+    if (!dash || dash.hidden) return false;
+    if ((window.scrollY || window.pageYOffset || 0) > 0) return false;
+    if (isFormControlTarget(target)) return false;
+    return true;
+  }
+
+  function setPullIndicator(delta) {
+    const ind = $('pull-indicator');
+    const txt = $('pull-text');
+    const offset = Math.min(Math.max(0, delta), PULL_MAX_PX);
+    const ready = delta >= PULL_THRESHOLD_PX;
+    if (ind) {
+      ind.hidden = false;
+      try {
+        if (ind.style && typeof ind.style.setProperty === 'function') {
+          ind.style.setProperty('--pull-offset', offset + 'px');
+        }
+      } catch (err) {
+        /* ignore */
+      }
+      if (ind.classList) ind.classList.toggle('is-ready', ready);
+    }
+    if (txt) txt.textContent = ready ? 'Отпустите для обновления' : 'Потяните для обновления';
+  }
+
+  function resetPullIndicator() {
+    const ind = $('pull-indicator');
+    const txt = $('pull-text');
+    if (ind) {
+      ind.hidden = true;
+      try {
+        if (ind.style && typeof ind.style.removeProperty === 'function') {
+          ind.style.removeProperty('--pull-offset');
+        }
+      } catch (err) {
+        /* ignore */
+      }
+      if (ind.classList) {
+        ind.classList.remove('is-ready');
+        ind.classList.remove('is-refreshing');
+      }
+    }
+    if (txt) txt.textContent = 'Потяните для обновления';
+  }
+
+  function onPullTouchStart(e) {
+    if (!e || !e.touches || e.touches.length !== 1) return;
+    if (!canStartPull(e.target)) return;
+    pullStartY = e.touches[0].clientY;
+    pullActive = true;
+    pullDelta = 0;
+  }
+
+  function onPullTouchMove(e) {
+    if (!pullActive || pullBusy || pullStartY === null) return;
+    if ((window.scrollY || window.pageYOffset || 0) > 0) {
+      pullActive = false;
+      pullStartY = null;
+      pullDelta = 0;
+      resetPullIndicator();
+      return;
+    }
+    if (!e || !e.touches || !e.touches.length) return;
+    const delta = e.touches[0].clientY - pullStartY;
+    if (delta <= PULL_START_SLOP_PX) {
+      pullDelta = Math.max(0, delta);
+      if (delta <= 0) resetPullIndicator();
+      return;
+    }
+    if (e.cancelable !== false && typeof e.preventDefault === 'function') e.preventDefault();
+    pullDelta = delta;
+    setPullIndicator(delta);
+  }
+
+  function onPullTouchEnd() {
+    if (!pullActive) return;
+    pullActive = false;
+    const delta = pullDelta;
+    pullStartY = null;
+    pullDelta = 0;
+    if (pullBusy) return;
+    if (delta >= PULL_THRESHOLD_PX) {
+      triggerPullRefresh();
+    } else {
+      resetPullIndicator();
+    }
+  }
+
+  function onPullTouchCancel() {
+    pullActive = false;
+    pullStartY = null;
+    pullDelta = 0;
+    if (!pullBusy) resetPullIndicator();
+  }
+
+  async function triggerPullRefresh() {
+    if (pullBusy) return;
+    pullBusy = true;
+    const ind = $('pull-indicator');
+    const txt = $('pull-text');
+    if (ind) {
+      ind.hidden = false;
+      try {
+        if (ind.style && typeof ind.style.setProperty === 'function') {
+          ind.style.setProperty('--pull-offset', '0px');
+        }
+      } catch (err) {
+        /* ignore */
+      }
+      if (ind.classList) {
+        ind.classList.remove('is-ready');
+        ind.classList.add('is-refreshing');
+      }
+    }
+    if (txt) txt.textContent = 'Обновление…';
+    try {
+      await refreshAll();
+    } catch (err) {
+      /* refreshAll never rejects */
+    }
+    setTimeout(function () {
+      resetPullIndicator();
+      pullBusy = false;
+    }, PULL_RESET_DELAY_MS);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PWA: service worker, update banner, install prompt, year
+  // ---------------------------------------------------------------------------
+
+  function showUpdateBanner() {
+    if (swReloading) return;
+    const banner = $('update-banner');
+    swUpdateBannerShown = true;
+    if (banner) banner.hidden = false;
+  }
+
+  function hideUpdateBanner() {
+    const banner = $('update-banner');
+    if (banner) banner.hidden = true;
+  }
+
+  function reloadOnceForUpdate() {
+    if (swReloadScheduled) return;
+    swReloadScheduled = true;
+    hideUpdateBanner();
+    try {
+      window.location.reload();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  function trackInstallingWorker(worker) {
+    if (!worker || typeof worker.addEventListener !== 'function') return;
+    worker.addEventListener('statechange', function () {
+      if (!worker || worker.state !== 'installed') return;
+      // First install has no controller yet; only an update replaces an existing one.
+      try {
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) showUpdateBanner();
+      } catch (err) {
+        /* ignore */
+      }
+    });
+  }
+
+  function handleUpdateReloadClick() {
+    const reg = swRegistration;
+    if (swReloading) return;
+    swReloading = true;
+    const waiting = reg && reg.waiting ? reg.waiting : null;
+    if (waiting && typeof waiting.postMessage === 'function') {
+      try {
+        waiting.postMessage({ type: 'SKIP_WAITING' });
+        return;
+      } catch (err) {
+        /* fall through to reload */
+      }
+    }
+    reloadOnceForUpdate();
+  }
 
   function setupPwa() {
     const installBtn = $('install-btn');
@@ -1510,12 +2294,35 @@
     const yearEl = $('year');
     if (yearEl) yearEl.textContent = String(new Date().getFullYear());
 
+    on('update-reload-btn', 'click', handleUpdateReloadClick);
+
     try {
       if ('serviceWorker' in navigator && navigator.serviceWorker &&
           typeof navigator.serviceWorker.register === 'function') {
-        const reg = navigator.serviceWorker.register('./sw.js');
-        if (reg && typeof reg.catch === 'function') {
-          reg.catch(function () { /* offline support is optional (WebView) */ });
+        const sw = navigator.serviceWorker;
+        if (typeof sw.addEventListener === 'function') {
+          sw.addEventListener('controllerchange', function () {
+            if (swReloading || swUpdateBannerShown) reloadOnceForUpdate();
+          });
+        }
+        const regPromise = sw.register('./sw.js');
+        if (regPromise && typeof regPromise.then === 'function') {
+          regPromise.then(function (reg) {
+            swRegistration = reg;
+            if (!reg) return;
+            try {
+              if (reg.waiting && sw.controller) showUpdateBanner();
+            } catch (err) {
+              /* ignore */
+            }
+            if (typeof reg.addEventListener === 'function') {
+              reg.addEventListener('updatefound', function () {
+                const nw = reg.installing;
+                if (!nw) return;
+                trackInstallingWorker(nw);
+              });
+            }
+          }, function () { /* offline support is optional (WebView) */ });
         }
       }
     } catch (err) {
@@ -1558,7 +2365,10 @@
   // ---------------------------------------------------------------------------
 
   function handleVisibilityChange() {
-    if (document.hidden) return;
+    // Releases the wake lock when hidden, re-acquires it when visible and still valid.
+    syncWakeLock();
+    if (document.hidden || document.visibilityState === 'hidden') return;
+    updateFreshness();
     if (isConfigured()) {
       refreshCodespace();
       scheduleNextPoll(pollIntervalMs);
@@ -1584,6 +2394,17 @@
     if (clockTimer) {
       clearInterval(clockTimer);
       clockTimer = null;
+    }
+    if (wakeLockSentinel) {
+      const old = wakeLockSentinel;
+      wakeLockSentinel = null;
+      wakeLockHeld = false;
+      try {
+        const p = old.release();
+        if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
+      } catch (err) {
+        /* ignore */
+      }
     }
   }
 
@@ -1613,11 +2434,15 @@
     }
 
     on('refresh-btn', 'click', manualRefresh);
+    on('diag-refresh-btn', 'click', refreshAll);
     on('start-btn', 'click', startCodespace);
     on('stop-btn', 'click', stopCodespace);
     on('ping-btn', 'click', function () { doPing('manual', true); });
     on('pair-btn', 'click', startPair);
     on('copy-link-btn', 'click', copyPairLink);
+    on('share-link-btn', 'click', sharePairLink);
+    on('check-token-btn', 'click', checkToken);
+    on('open-repo-btn', 'click', openRepo);
     on('discover-btn', 'click', discoverCodespaces);
     on('settings-toggle', 'click', function (e) {
       e.preventDefault();
@@ -1627,6 +2452,7 @@
     on('autoping-toggle', 'change', function () {
       const toggle = $('autoping-toggle');
       autopingEnabled = !!(toggle && toggle.checked);
+      vibrate(8);
       STORE.set(KEYS.autoping, autopingEnabled ? '1' : '0');
       if (autopingEnabled) {
         autopingNextAt = 0;
@@ -1650,8 +2476,19 @@
       }
       window.addEventListener('appinstalled', handleAppInstalled);
       window.addEventListener('pagehide', cleanup);
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
     } catch (err) {
       /* non-browser WebView host */
+    }
+
+    try {
+      document.addEventListener('touchstart', onPullTouchStart, { passive: true });
+      document.addEventListener('touchmove', onPullTouchMove, { passive: false });
+      document.addEventListener('touchend', onPullTouchEnd, { passive: true });
+      document.addEventListener('touchcancel', onPullTouchCancel, { passive: true });
+    } catch (err) {
+      /* touch events unavailable (desktop) */
     }
   }
 
@@ -1668,8 +2505,18 @@
     if (!isLocalDebugHost()) return;
     try {
       window.__och = {
+        version: APP_VERSION,
         refreshCodespace: refreshCodespace,
         refresh: refreshCodespace,
+        refreshAll: refreshAll,
+        diagnostics: runDiagnostics,
+        checkToken: checkToken,
+        share: sharePairLink,
+        qr: renderPairQr,
+        freshness: updateFreshness,
+        tickAutoping: updateAutopingUI,
+        toast: toast,
+        pingStats: readPingStats,
         ping: function (source) {
           const src = source === 'auto' ? 'auto' : 'manual';
           return doPing(src, src === 'manual');
@@ -1681,7 +2528,12 @@
             state: stateKey,
             lastUsedAt: lastUsedAt,
             autoping: autopingEnabled,
-            backend: computeBackend()
+            backend: computeBackend(),
+            lastUpdatedAt: lastUpdatedAt,
+            lastDiagAt: lastDiagAt,
+            refreshing: refreshing,
+            pullBusy: pullBusy,
+            wakeLockHeld: wakeLockHeld
           };
         }
       };
@@ -1705,10 +2557,18 @@
     const dot = $('state-dot');
     if (dot) dot.setAttribute('aria-hidden', 'true');
 
+    const versionEl = $('app-version');
+    if (versionEl) {
+      versionEl.textContent = APP_VERSION;
+      versionEl.dataset.version = APP_VERSION;
+    }
+
     applyState('other', 'Нет данных', 'Данные ещё не загружены');
     renderPairUI();
     initPingStatus();
     renderButtons();
+    updateFreshness();
+    syncOfflineBanner();
 
     autopingEnabled = STORE.get(KEYS.autoping, '') === '1';
     const autopingToggle = $('autoping-toggle');
@@ -1729,6 +2589,7 @@
     clockTimer = setInterval(function () {
       updateTimer();
       tickPairLink();
+      updateFreshness();
     }, 1000);
 
     if (autopingEnabled) startAutoping();

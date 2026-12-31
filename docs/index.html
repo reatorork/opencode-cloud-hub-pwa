@@ -19,6 +19,7 @@
   <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png">
   <link rel="apple-touch-icon" href="./icons/icon-192.png">
   <link rel="stylesheet" href="./style.css">
+  <script src="./qr.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-state="other">
@@ -30,6 +31,8 @@
   </div>
 
   <div class="app">
+
+    <div id="refresh-bar" class="refresh-bar" aria-hidden="true"></div>
 
     <header class="app-header">
       <div class="brand">
@@ -48,6 +51,13 @@
         <span>Установить</span>
       </button>
     </header>
+
+    <div id="offline-banner" class="banner banner--offline" role="status" hidden>Нет сети — показаны последние данные</div>
+
+    <div id="update-banner" class="update-banner" role="status" hidden>
+      <span class="update-banner-text">Доступно обновление</span>
+      <button id="update-reload-btn" class="update-banner-btn" type="button">Перезагрузить</button>
+    </div>
 
     <main class="app-main">
 
@@ -105,6 +115,11 @@
 
       <section id="dash" class="dash" hidden>
 
+        <div id="pull-indicator" class="pull-indicator" hidden aria-hidden="true">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="pull-text">Потяните для обновления</span>
+        </div>
+
         <section class="card hero">
           <div class="hero-top">
             <p class="micro-label">Статус стенда</p>
@@ -113,11 +128,13 @@
             </button>
           </div>
           <h2 id="codespace-title" class="hero-title">—</h2>
+          <p id="codespace-meta" class="hero-meta" hidden></p>
           <div id="state-badge" class="state-badge" data-state="other" aria-live="polite">
             <span id="state-dot" class="state-dot"></span>
             <span id="state-label" class="state-label">Проверяем…</span>
           </div>
           <p id="state-sub" class="hero-sub">Обновление каждые 10 секунд</p>
+          <p id="last-updated" class="last-updated">Ожидание данных…</p>
         </section>
 
         <section class="card timer-card">
@@ -175,10 +192,19 @@
             <p class="micro-label micro-label--emerald">Ссылка для OpenCode</p>
             <p id="pair-link" class="pair-link"></p>
             <p id="pair-meta" class="pair-meta">Действует 5 минут · одноразовая</p>
+            <div id="pair-qr-wrap" class="pair-qr-wrap" hidden>
+              <canvas id="pair-qr" class="pair-qr" width="220" height="220" role="img" aria-label="QR-код ссылки подключения"></canvas>
+              <p class="pair-qr-hint">Наведите камеру OpenCode</p>
+            </div>
             <button id="copy-link-btn" class="btn btn--primary btn--xl" type="button" disabled>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               <span>Скопировать ссылку</span>
             </button>
+            <button id="share-link-btn" class="btn btn--ghost btn--xl" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+              <span>Поделиться</span>
+            </button>
+            <p id="pair-wake-note" class="pair-wake-note" hidden>Экран не погаснет, пока действует ссылка</p>
           </div>
         </section>
 
@@ -204,6 +230,38 @@
           </div>
         </section>
 
+        <section id="diag-card" class="card diag" aria-labelledby="diag-title">
+          <header class="diag-head">
+            <h3 id="diag-title" class="card-title">Диагностика</h3>
+            <button id="diag-refresh-btn" class="icon-btn icon-btn--sm" type="button" aria-label="Проверить соединение">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </header>
+          <div class="kl-stats">
+            <div class="kl-row">
+              <span class="kl-k">Backend</span>
+              <span id="diag-backend" class="kl-v mono diag-v" data-tone="idle">—</span>
+            </div>
+            <div class="kl-row">
+              <span class="kl-k">Helper</span>
+              <span id="diag-helper" class="kl-v mono diag-v" data-tone="idle">—</span>
+            </div>
+            <div class="kl-row">
+              <span class="kl-k">Порт 8080</span>
+              <span id="diag-port" class="kl-v mono diag-v" data-tone="idle">—</span>
+            </div>
+            <div class="kl-row">
+              <span class="kl-k">Обновлено</span>
+              <span id="diag-updated" class="kl-v mono diag-v" data-tone="idle">—</span>
+            </div>
+          </div>
+          <div class="diag-actions">
+            <button id="check-token-btn" class="btn btn--ghost" type="button">Проверить токен</button>
+            <button id="open-repo-btn" class="btn btn--ghost" type="button">Репозиторий</button>
+          </div>
+          <p id="token-check-status" class="diag-note" aria-live="polite" data-tone="idle"></p>
+        </section>
+
         <section class="card activity-card">
           <h3 class="card-title">Журнал</h3>
           <ul id="activity-list" class="activity-list"></ul>
@@ -216,6 +274,7 @@
     <footer class="app-footer">
       <p>5 минут на ссылку · 240 минут сессии</p>
       <p class="app-footer-year">OpenCode Cloud Hub · <span id="year">2026</span></p>
+      <p class="app-footer-version">PWA <span id="app-version">1.2.0</span> · APK 1.2.0</p>
     </footer>
 
   </div>
