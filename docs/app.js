@@ -234,6 +234,7 @@
 
   let stateKey = 'other';
   let stateKnown = false;
+  let availableSince = 0;
   let lastUsedAt = null;
 
   let refreshing = false;
@@ -612,6 +613,28 @@
     }
   }
 
+  // Codespaces becomes Available a few seconds before postStartCommand finishes publishing
+  // port 8080. After a fresh start, retry /ping and /pair network failures for up to 30 s
+  // instead of surfacing a transient "Backend недоступен".
+  async function postJsonReady(url, body, timeoutMs) {
+    const deadline = Date.now() + 30000;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await postJson(url, body, timeoutMs);
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        const recent = availableSince > 0 && (Date.now() - availableSince) < 45000;
+        if (recent && Date.now() < deadline && attempt < 8) {
+          attempt += 1;
+          await new Promise(function (resolve) { setTimeout(resolve, 3000); });
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Codespace state, polling, timer
   // ---------------------------------------------------------------------------
@@ -641,7 +664,13 @@
   }
 
   function applyState(key, label, subText) {
+    const prevKey = stateKey;
     stateKey = key;
+    if (key === 'available') {
+      if (prevKey !== 'available') availableSince = Date.now();
+    } else {
+      availableSince = 0;
+    }
     const badge = $('state-badge');
     if (badge) badge.dataset.state = key;
     if (document.body) document.body.dataset.state = key;
@@ -956,7 +985,7 @@
     const startedAt = perf();
 
     try {
-      const r = await postJson(base + '/ping', { source: src }, PING_TIMEOUT_MS);
+      const r = await postJsonReady(base + '/ping', { source: src }, PING_TIMEOUT_MS);
       const latency = Math.max(0, Math.round(perf() - startedAt));
       const ok = r.ok && (!r.data || r.data.ok !== false);
       if (ok) {
@@ -1236,7 +1265,7 @@
 
     let ok = false;
     try {
-      const r = await postJson(base + '/pair', {}, PAIR_TIMEOUT_MS);
+      const r = await postJsonReady(base + '/pair', {}, PAIR_TIMEOUT_MS);
       if (r.ok && r.data && typeof r.data.link === 'string' && r.data.link) {
         const now = Date.now();
         let createdAt = now;
