@@ -13,7 +13,8 @@
     autoping: 'och.autoping',
     lastPing: 'och.lastPing',
     lastPairLink: 'och.lastPairLink',
-    lastPairLinkAt: 'och.lastPairLinkAt'
+    lastPairLinkAt: 'och.lastPairLinkAt',
+    preconfigVersion: 'och.preconfigVersion'
   };
 
   const GITHUB_API = 'https://api.github.com';
@@ -129,6 +130,96 @@
         /* ignore */
       }
     }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Embedded preconfiguration (injected by the Android WebView wrapper)
+  // ---------------------------------------------------------------------------
+
+  let appInitialized = false;
+
+  function isValidPreconfigBackend(value) {
+    if (typeof value !== 'string' || !value) return false;
+    if (/\s/.test(value)) return false;
+    if (!/^https:\/\//i.test(value)) return false;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'https:' || !parsed.hostname) return false;
+      if (parsed.username || parsed.password) return false;
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function applyPreconfig(cfg, opts) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
+    if (typeof cfg.token !== 'string') return false;
+    const token = cfg.token.trim();
+    if (!token) return false;
+    if (typeof cfg.codespace !== 'string') return false;
+    const codespace = cfg.codespace.trim();
+    if (!codespace || !CODESPACE_NAME_RE.test(codespace)) return false;
+
+    const backend = isValidPreconfigBackend(cfg.backend) ? cfg.backend : '';
+    let version = '1';
+    try {
+      if (cfg.version !== undefined && cfg.version !== null) {
+        const normalized = String(cfg.version).trim();
+        if (normalized) version = normalized;
+      }
+    } catch (err) {
+      version = '1';
+    }
+    const autoPingEnabled = cfg.autoPing !== false;
+
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.getItem !== 'function' || typeof ls.setItem !== 'function' ||
+          typeof ls.removeItem !== 'function') {
+        return false;
+      }
+
+      const storedVersion = ls.getItem(KEYS.preconfigVersion);
+      if (storedVersion !== null && storedVersion !== undefined && String(storedVersion) === version) {
+        return false;
+      }
+
+      const prevToken = ls.getItem(KEYS.token);
+      const prevCodespace = ls.getItem(KEYS.codespace);
+
+      ls.setItem(KEYS.token, token);
+      ls.setItem(KEYS.codespace, codespace);
+      ls.setItem(KEYS.backend, backend);
+      ls.setItem(KEYS.autoping, autoPingEnabled ? '1' : '');
+      if (prevToken !== token || prevCodespace !== codespace) {
+        ls.removeItem(KEYS.lastPairLink);
+        ls.removeItem(KEYS.lastPairLinkAt);
+      }
+      ls.setItem(KEYS.preconfigVersion, version);
+      const savedVersion = ls.getItem(KEYS.preconfigVersion);
+      if (savedVersion === null || savedVersion === undefined || String(savedVersion) !== version) {
+        return false;
+      }
+    } catch (err) {
+      return false;
+    }
+
+    const options = opts || {};
+    if (options.reload === true && appInitialized) {
+      try {
+        if (window.location && typeof window.location.reload === 'function') {
+          window.location.reload();
+        }
+      } catch (err) {
+        /* reload is best-effort */
+      }
+    }
+    return true;
+  }
+
+  window.__ochApplyPreconfig = function (cfg) {
+    return applyPreconfig(cfg, { reload: true });
   };
 
   // ---------------------------------------------------------------------------
@@ -1571,6 +1662,13 @@
   }
 
   function init() {
+    // Seed config embedded by the Android WebView wrapper before reading storage,
+    // so the dashboard opens configured without a reload.
+    try {
+      if (window.__PRECONFIG__) applyPreconfig(window.__PRECONFIG__);
+    } catch (err) {
+      /* invalid preconfig is ignored */
+    }
     loadConfig();
     setupPwa();
     updateHeader();
@@ -1608,6 +1706,7 @@
     else updateAutopingUI();
 
     if (isLocalDebugHost()) exposeTestApi();
+    appInitialized = true;
   }
 
   if (document.readyState === 'loading') {
