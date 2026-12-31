@@ -104,10 +104,11 @@ async function precache() {
 }
 
 self.addEventListener('install', function (event) {
+  // Do NOT skipWaiting here: a new worker waits until the page shows the update banner
+  // and the user taps "Перезагрузить" (SKIP_WAITING message below), so an update can never
+  // auto-reload the page in the middle of a pair request.
   event.waitUntil(
-    precache()
-      .catch(function () { /* install must not hang forever */ })
-      .then(function () { return self.skipWaiting(); })
+    precache().catch(function () { /* install must not hang forever */ })
   );
 });
 

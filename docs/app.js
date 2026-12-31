@@ -1390,6 +1390,11 @@
       return false;
     }
     try {
+      // Pair links are ASCII today, but use UTF-8 byte encoding when the library exposes it.
+      try {
+        const utf8 = window.qrcode.stringToBytesFuncs && window.qrcode.stringToBytesFuncs['UTF-8'];
+        if (typeof utf8 === 'function') window.qrcode.stringToBytes = utf8;
+      } catch (err) { /* optional */ }
       const qr = window.qrcode(0, 'M');
       qr.addData(link);
       qr.make();
@@ -1428,6 +1433,8 @@
   function isPairLinkVisible() {
     if (!pairLink || pairRemainingMs() <= 0 || pairInFlight) return false;
     if (document.hidden === true || document.visibilityState === 'hidden') return false;
+    const dash = $('dash');
+    if (!dash || dash.hidden) return false;
     const card = $('pair-card');
     if (card && card.hidden) return false;
     return true;
@@ -1952,6 +1959,9 @@
         updateFreshness();
         return;
       }
+      const healthService = typeof health.json.service === 'string' && health.json.service
+        ? health.json.service
+        : '';
       diagSet('diag-backend', 'доступен · ' + ms + ' мс', 'ok');
       let statusRes = null;
       try {
@@ -1960,9 +1970,9 @@
         statusRes = null;
       }
       if (statusRes && statusRes.ok && statusRes.json && typeof statusRes.json === 'object') {
-        const service = typeof statusRes.json.service === 'string' && statusRes.json.service
+        const service = (typeof statusRes.json.service === 'string' && statusRes.json.service)
           ? statusRes.json.service
-          : 'helper';
+          : (healthService || 'helper');
         diagSet('diag-helper', service + ' · uptime ' + fmtUptime(statusRes.json.uptime_seconds), 'ok');
         diagSet('diag-port', '8080 опубликован', 'ok');
       } else {
@@ -1992,7 +2002,7 @@
   async function checkToken() {
     if (tokenChecking) return;
     const btn = $('check-token-btn');
-    const token = String(config.token || valueOf('token-input') || '').trim();
+    const token = String(valueOf('token-input') || config.token || '').trim();
     if (!token) {
       setTokenCheckStatus('Сначала укажите GitHub-токен', 'warn');
       return;
